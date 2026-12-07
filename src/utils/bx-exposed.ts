@@ -278,5 +278,8 @@ export const BxExposed = {
 
     isGyroActive: isFullVersion() ? () => GyroManager.getInstance().isActivelyPolling() : () => false,
     feedGyroData: isFullVersion() ? (data: ExternalGyroSample) => GyroManager.getInstance().feedExternalSample(data) : () => {},
+    gyroDebug: isFullVersion() ? () => GyroManager.getInstance().getDebugLine() : () => '',
     toggleGyro: isFullVersion() ? (force?: boolean) => GyroManager.getInstance().toggle(force) : () => Promise.resolve(false),
+    // Current gyro source ('auto' | 'device' | 'controller'), for hosts that must decide how to reach the controller
+    gyroSource: isFullVersion() ? () => GyroManager.getInstance().getSource() : () => 'auto',
 };

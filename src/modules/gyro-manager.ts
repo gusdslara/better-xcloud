@@ -58,6 +58,18 @@ type SampleState = {
     lastTimestamp: number;
 };
 
+// Controller gyro tuning (motion / aiming behavior)
+const CONTROLLER_GAIN = 0.75;           // overall, relative to the phone
+const CONTROLLER_SLOW_GAIN = 0.55;      // share of the gain left for very slow movements
+const CONTROLLER_FAST_DPS = 60;         // from this turn rate on the full gain applies
+
+// How forgiving player space is with a turn that is not exactly around the vertical (1 = world space)
+const PLAYER_SPACE_YAW_RELAX = 2;
+
+// Push that takes a resting stick past the game's deadzone, and the real-stick deflection where it is gone
+const DEADZONE_PUSH = 0.08;
+const DEADZONE_PUSH_FADE = 0.15;
+
 const HID_FILTERS = [
     // Sony DualSense / DualSense Edge / DualShock 4
     { vendorId: 0x054c, productId: 0x0ce6 },
@@ -160,6 +172,7 @@ export class GyroManager {
     private hidImuEnableAt = 0;
     private hidImuEnableCount = 0;
     private injectedPacketCount = 0;
+    private outputIsMotion = true;
     private pauseReason = '';
     private activeControllerMethod: 'webhid' | 'gamepad' | 'bridge' | null = null;
     private activeControllerName: string | null = null;
@@ -298,6 +311,10 @@ export class GyroManager {
         ].join(' | ');
     }
 
+    getSource(): GyroSource {
+        return this.source;
+    }
+
     isEnabled(): boolean {
         return this.mode !== GyroMode.OFF;
     }
@@ -405,10 +422,30 @@ export class GyroManager {
         }
 
         const stickLabel = this.stick === GyroStick.LS ? t('left-stick') : t('right-stick');
-        const statusMsg = targetEnable ? `${t('enabled')} (${stickLabel})` : t('disabled');
+        const statusMsg = targetEnable ? `${t('enabled')} (${stickLabel}, ${this.sourceLabel(this.source)})` : t('disabled');
         Toast.show(`🎯 ${t('gyroscope')}`, statusMsg, { instant: true });
 
         return targetEnable;
+    }
+
+    private sourceLabel(source: GyroSource): string {
+        return source === GyroSource.DEVICE ? t('device') : source === GyroSource.CONTROLLER ? t('controller') : t('auto');
+    }
+
+    /** Auto -> controller -> this device's own sensors. The choice is saved like any stream setting. */
+    cycleSource(): GyroSource {
+        const order = [GyroSource.AUTO, GyroSource.CONTROLLER, GyroSource.DEVICE];
+        const next = order[(order.indexOf(this.source) + 1) % order.length];
+
+        setStreamPref(StreamPref.GYRO_SOURCE, next, 'direct');
+        this.refreshSettings();
+        if (next !== GyroSource.CONTROLLER) {
+            this.requestDevicePermissions();
+        }
+        this.recalibrate(false);
+
+        Toast.show(t('gyro-source'), this.sourceLabel(next), { instant: true });
+        return next;
     }
 
     switchTargetStick(): GyroStick {
@@ -1029,36 +1066,50 @@ export class GyroManager {
         } else {
             // Motion / Angular Velocity mode (Aiming / Camera)
             let horizDegPerSec: number;
-            if (sample === this.deviceState && sample.hasGravity) {
-                // Turn rate around the real-world vertical axis (angular velocity projected onto gravity),
-                // so turning left/right works the same whether the phone is held upright, tilted back or flat
+            if (sample === this.controllerState && sample.hasGravity) {
+                // "Player space" (as in Steam Input / native games): gravity only decides the direction of the turn
+                // and how the yaw and roll axes mix, while the amount comes from the rotation the hands actually
+                // made. Projecting onto gravity alone ("world space") shrinks a wrist turn by the cosine of how far
+                // the controller is tilted, so turning it in place felt weaker than turning the whole body.
+                const worldYaw = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz;
+                const planar = Math.sqrt(sample.aimRightRate * sample.aimRightRate + sample.rollRightRate * sample.rollRightRate);
+                horizDegPerSec = Math.sign(worldYaw) * Math.min(Math.abs(worldYaw) * PLAYER_SPACE_YAW_RELAX, planar);
+            } else if (sample.hasGravity) {
+                // Phone: turn rate around the real-world vertical axis (angular velocity projected onto gravity),
+                // the same whether it is held upright, tilted back or flat
                 horizDegPerSec = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz - sample.aimUpRate * sample.gx;
             } else {
-                // Combine yaw + 0.45 * roll so natural wrist turns feel responsive at any holding angle
-                horizDegPerSec = sample.aimRightRate + 0.45 * sample.rollRightRate;
+                // No accelerometer: yaw around the face of the device is all we can use
+                horizDegPerSec = sample.aimRightRate;
             }
             const vertDegPerSec = sample.aimUpRate;
 
             // At 100% sensitivity, 85 deg/s = 1.0 stick deflection
             const fullScaleDps = 85;
-            rawX = (horizDegPerSec / fullScaleDps) * sensX;
-            rawY = (vertDegPerSec / fullScaleDps) * sensY;
+            let gain = 1 / fullScaleDps;
+            if (sample === this.controllerState) {
+                // A controller is turned with the wrists, faster and shakier than a phone: lower overall gain, and
+                // even lower for slow movements so fine aiming is precise while fast turns keep their reach
+                const speed = Math.sqrt(horizDegPerSec * horizDegPerSec + vertDegPerSec * vertDegPerSec);
+                gain *= CONTROLLER_GAIN * (CONTROLLER_SLOW_GAIN + (1 - CONTROLLER_SLOW_GAIN) * clamp(speed / CONTROLLER_FAST_DPS, 0, 1));
+            }
+            rawX = horizDegPerSec * gain * sensX;
+            rawY = vertDegPerSec * gain * sensY;
 
+            // Noise gate only: the push past the game's own stick deadzone is added in buildGyroPacket(),
+            // where the position of the real stick is known
             const mag = Math.sqrt(rawX * rawX + rawY * rawY);
             const motionNoiseGate = Math.max(0.008, dzNorm * 0.5);
             if (mag < motionNoiseGate) {
                 rawX = 0;
                 rawY = 0;
             } else {
-                // Subtle deadzone counterweight (0.08) so games with internal stick deadzones respond immediately to fine aiming
-                const counterweight = 0.08;
-                const rescaled = counterweight + ((mag - motionNoiseGate) / Math.max(0.01, 1 - motionNoiseGate)) * (1 - counterweight);
-                const clampedMag = Math.min(1, rescaled);
-                const scale = clampedMag / mag;
+                const scale = Math.min(1, (mag - motionNoiseGate) / Math.max(0.01, 1 - motionNoiseGate)) / mag;
                 rawX *= scale;
                 rawY *= scale;
             }
         }
+        this.outputIsMotion = effectiveBehavior !== GyroBehavior.TILT;
 
         if (effectiveAxes === GyroAxes.HORIZONTAL) {
             rawY = 0;
@@ -1165,15 +1216,29 @@ export class GyroManager {
         const packet: XcloudGamepad = Object.assign({}, base);
         packet.Dirty = true;
 
-        let stickBits: number;
-        if (this.stick === GyroStick.LS) {
-            packet.LeftThumbXAxis = clamp((base.LeftThumbXAxis || 0) + gx, -1, 1);
-            packet.LeftThumbYAxis = clamp((base.LeftThumbYAxis || 0) + gy, -1, 1);
-            stickBits = PHYSICALITY_LEFT_STICK;
+        const left = this.stick === GyroStick.LS;
+        const baseX = (left ? base.LeftThumbXAxis : base.RightThumbXAxis) || 0;
+        const baseY = (left ? base.LeftThumbYAxis : base.RightThumbYAxis) || 0;
+
+        // Games ignore a stick inside their deadzone, so a resting stick needs a small push for slow gyro movements
+        // to register. Once the real stick is deflected the game is already past its deadzone: the push would be
+        // a jump on top of what the thumb is doing, so it fades out and the gyro is added as is.
+        const mag = Math.sqrt(gx * gx + gy * gy);
+        if (this.outputIsMotion && mag > 0) {
+            const baseMag = Math.sqrt(baseX * baseX + baseY * baseY);
+            const push = DEADZONE_PUSH * clamp(1 - baseMag / DEADZONE_PUSH_FADE, 0, 1);
+            const scale = Math.min(1, push + mag * (1 - push)) / mag;
+            gx *= scale;
+            gy *= scale;
+        }
+
+        const stickBits = left ? PHYSICALITY_LEFT_STICK : PHYSICALITY_RIGHT_STICK;
+        if (left) {
+            packet.LeftThumbXAxis = clamp(baseX + gx, -1, 1);
+            packet.LeftThumbYAxis = clamp(baseY + gy, -1, 1);
         } else {
-            packet.RightThumbXAxis = clamp((base.RightThumbXAxis || 0) + gx, -1, 1);
-            packet.RightThumbYAxis = clamp((base.RightThumbYAxis || 0) + gy, -1, 1);
-            stickBits = PHYSICALITY_RIGHT_STICK;
+            packet.RightThumbXAxis = clamp(baseX + gx, -1, 1);
+            packet.RightThumbYAxis = clamp(baseY + gy, -1, 1);
         }
 
         if (gx !== 0 || gy !== 0) {

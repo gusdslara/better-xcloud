@@ -207,9 +207,11 @@ export class StreamUiHandler {
                 const enabled = await GyroManager.getInstance().toggle();
                 $btnGyro!.classList.toggle('bx-stream-menu-button-on', enabled);
             });
+            // Long press / right click: gyro source (controller or this device), so the phone's gyro can be
+            // picked mid-game while the controller keeps the sticks. Stick switching stays in the game bar.
             $btnGyro?.addEventListener('contextmenu', e => {
                 e.preventDefault();
-                GyroManager.getInstance().switchTargetStick();
+                GyroManager.getInstance().cycleSource();
             });
 
             StreamUiHandler.$btnGyro = $btnGyro;

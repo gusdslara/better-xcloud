@@ -622,12 +622,13 @@ export class SettingsDialog extends NavigationDialog {
                     });
                 },
             },
+            // Right after the mode: picking the phone's gyro while playing with a controller is a common switch
             {
-                pref: StreamPref.GYRO_STICK,
+                pref: StreamPref.GYRO_SOURCE,
                 multiLines: true,
             },
             {
-                pref: StreamPref.GYRO_SOURCE,
+                pref: StreamPref.GYRO_STICK,
                 multiLines: true,
             },
             {
