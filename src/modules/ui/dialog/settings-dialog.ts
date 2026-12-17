@@ -567,6 +567,11 @@ export class SettingsDialog extends NavigationDialog {
                         const shortName = status.controllerName.replace(/\s*\(.*?\)\s*/g, '').trim();
                         ctrlDetail = ` (${shortName})`;
                     }
+                    // The host knows these controllers and the system gives no gyroscope for any of them
+                    const hostControllers = gyroManager.getHostControllers();
+                    if (!status.controllerGyroActive && hostControllers.length && !hostControllers.some(c => c.gyro)) {
+                        ctrlDetail = ` (${hostControllers[0].name}: ${t('gyro-no-sensor')})`;
+                    }
                     $statusText.textContent = `📱 ${t('device')}: ${devIcon}   |   🎮 ${t('controller')}: ${ctrlIcon}${ctrlDetail}`;
                     $debugText.textContent = gyroManager.getDebugLine();
                 };
@@ -591,7 +596,8 @@ export class SettingsDialog extends NavigationDialog {
                     }),
                 ];
 
-                if (gyroManager.hasWebHidSupport()) {
+                // CloudPad finds the controllers by itself
+                if (gyroManager.hasWebHidSupport() && !('CLOUDPAD' in window)) {
                     buttons.push(createButton({
                         label: t('gyro-connect-controller'),
                         icon: BxIcon.CONTROLLER,
@@ -625,6 +631,10 @@ export class SettingsDialog extends NavigationDialog {
             // Right after the mode: picking the phone's gyro while playing with a controller is a common switch
             {
                 pref: StreamPref.GYRO_SOURCE,
+                multiLines: true,
+            },
+            {
+                pref: StreamPref.GYRO_OUTPUT,
                 multiLines: true,
             },
             {

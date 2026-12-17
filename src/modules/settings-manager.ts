@@ -57,6 +57,9 @@ export class SettingsManager {
         [StreamPref.GYRO_SOURCE]: {
             onChangeUi: refreshGyroSettings,
         },
+        [StreamPref.GYRO_OUTPUT]: {
+            onChangeUi: refreshGyroSettings,
+        },
         [StreamPref.GYRO_STICK]: {
             onChangeUi: refreshGyroSettings,
         },

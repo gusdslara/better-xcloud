@@ -1,5 +1,5 @@
 import { StreamPref } from "@/enums/pref-keys";
-import { GyroAxes, GyroBehavior, GyroMode, GyroSource, GyroStick } from "@/enums/pref-values";
+import { GyroAxes, GyroBehavior, GyroMode, GyroOutput, GyroSource, GyroStick } from "@/enums/pref-values";
 import { BxEventBus } from "@/utils/bx-event-bus";
 import { BxLogger } from "@/utils/bx-logger";
 import { generateVirtualControllerMapping, isGyroCapableGamepad, isMotionSensorSubGamepad } from "@/utils/gamepad";
@@ -8,6 +8,7 @@ import { getStreamPref, setStreamPref } from "@/utils/pref-utils";
 import { Toast } from "@/utils/toast";
 import { t } from "@/utils/translation";
 import { UserAgent } from "@/utils/user-agent";
+import { GyroTouch } from "./gyro-touch";
 
 export type ExternalGyroSample = {
     // Angular velocity in deg/s (controller/screen frame: +wx pitch up, -wy yaw right, -wz roll right)
@@ -19,6 +20,14 @@ export type ExternalGyroSample = {
     gy?: number;
     gz?: number;
     source?: 'device' | 'controller';
+    // Controller's name
+    name?: string;
+};
+
+/** A controller as seen by the native host (CloudPad), which knows whether the system exposes its gyroscope */
+export type HostController = {
+    name: string;
+    gyro: boolean;
 };
 
 export type GyroSensorStatus = {
@@ -53,7 +62,11 @@ type SampleState = {
     biasRight: number;
     biasUp: number;
     biasRoll: number;
-    stillFrames: number;
+    // Stillness detection: raw rates at the start of the current quiet window
+    refRight: number;
+    refUp: number;
+    refRoll: number;
+    stillSince: number;
 
     lastTimestamp: number;
 };
@@ -69,6 +82,20 @@ const PLAYER_SPACE_YAW_RELAX = 2;
 // Push that takes a resting stick past the game's deadzone, and the real-stick deflection where it is gone
 const DEADZONE_PUSH = 0.08;
 const DEADZONE_PUSH_FADE = 0.15;
+
+// A hand never holds a rate this constant, a resting sensor does (whatever its offset is)
+const STILL_JITTER_DPS = 1.5;
+const STILL_MS = 350;
+// Large offsets (cheap / cloned IMUs) need a longer quiet window, to not mistake a slow steady turn for one
+const LARGE_BIAS_DPS = 3.5;
+const LARGE_BIAS_MAX_DPS = 60;
+const LARGE_BIAS_STILL_MS = 1500;
+
+// AUTO source with both sensors alive: frames of evidence before switching between them
+const AUTO_EVIDENCE_FRAMES = 20;
+
+const HID_OPEN_RETRY_MS = 3000;
+const HID_OPEN_RETRIES = 10;
 
 const HID_FILTERS = [
     // Sony DualSense / DualSense Edge / DualShock 4
@@ -105,7 +132,10 @@ function createEmptySampleState(): SampleState {
         biasRight: 0,
         biasUp: 0,
         biasRoll: 0,
-        stillFrames: 0,
+        refRight: 0,
+        refUp: 0,
+        refRoll: 0,
+        stillSince: 0,
         lastTimestamp: 0,
     };
 }
@@ -119,6 +149,12 @@ function unwrapAngleDelta(curr: number, prev: number): number {
     while (delta > 180) delta -= 360;
     while (delta < -180) delta += 360;
     return delta;
+}
+
+function hasInput(gp: XcloudGamepad): boolean {
+    return Math.hypot(gp.LeftThumbXAxis || 0, gp.LeftThumbYAxis || 0) > 0.25 || Math.hypot(gp.RightThumbXAxis || 0, gp.RightThumbYAxis || 0) > 0.25
+        || !!(gp.A || gp.B || gp.X || gp.Y || gp.LeftShoulder || gp.RightShoulder || gp.LeftTrigger || gp.RightTrigger
+        || gp.DPadUp || gp.DPadDown || gp.DPadLeft || gp.DPadRight || gp.LeftThumb || gp.RightThumb || gp.View || gp.Menu);
 }
 
 export class GyroManager {
@@ -166,8 +202,10 @@ export class GyroManager {
     private openedHidDevices: Set<any> = new Set();
     private switchPacketNumber = 0;
     // Diagnostics, shown in the settings dialog
+    private hidOpenFailures: WeakMap<any, number> = new WeakMap();
     private hidReportCount = 0;
     private hidLastReportId = -1;
+    private hidLastSampleAt = 0;
     private hidZeroImuStreak = 0;
     private hidImuEnableAt = 0;
     private hidImuEnableCount = 0;
@@ -176,11 +214,21 @@ export class GyroManager {
     private pauseReason = '';
     private activeControllerMethod: 'webhid' | 'gamepad' | 'bridge' | null = null;
     private activeControllerName: string | null = null;
+    private hostControllers: HostController[] = [];
+
+    // AUTO source: which sensor is being used to aim when both are alive
+    private autoPrefersController = true;
+    private autoEvidence = 0;
+
+    private touch = new GyroTouch(() => this.isTouchAiming);
+    private isTouchAiming = false;
+    private lastPhysicalInputAt = 0;
 
     // Cached current preferences for fast frame loop
     private mode: GyroMode = GyroMode.OFF;
     private lastActiveNonOffMode: GyroMode = GyroMode.ON;
     private source: GyroSource = GyroSource.AUTO;
+    private output: GyroOutput = GyroOutput.AUTO;
     private stick: GyroStick = GyroStick.RS;
     private behavior: GyroBehavior = GyroBehavior.AUTO;
     private axes: GyroAxes = GyroAxes.AUTO;
@@ -192,6 +240,9 @@ export class GyroManager {
 
     private constructor() {
         BxLogger.info(this.LOG_TAG, 'constructor()');
+        // Something called from here may ask for the instance (a host's navigator.hid reads the gyro source):
+        // without this getInstance() would construct another one, and that one another...
+        GyroManager.instance = this;
         this.probeDeviceSensorOnce();
         this.refreshSettings();
         this.setupEvents();
@@ -289,10 +340,10 @@ export class GyroManager {
         return {
             deviceApiSupported: this.hasDeviceSensorSupport(),
             deviceReceiving,
-            controllerGamepadDetected: controllerGamepadDetected || this.openedHidDevices.size > 0,
+            controllerGamepadDetected: controllerGamepadDetected || this.openedHidDevices.size > 0 || this.hostControllers.some(c => c.gyro),
             controllerGyroActive: this.openedHidDevices.size > 0 || motionSubGamepadFound || controllerRecent,
             controllerMethod: method,
-            controllerName: this.activeControllerName || detectedGamepadName,
+            controllerName: this.activeControllerName || this.hostControllers.find(c => c.gyro)?.name || detectedGamepadName,
             webHidSupported: this.hasWebHidSupport(),
         };
     }
@@ -306,9 +357,36 @@ export class GyroManager {
             'hid ' + this.openedHidDevices.size + ' dev, ' + this.hidReportCount + ' reports, id 0x' + (this.hidLastReportId < 0 ? '--' : this.hidLastReportId.toString(16)),
             'imu ' + (this.hidZeroImuStreak > 30 ? 'OFF' : 'ok') + ' (re-enabled ' + this.hidImuEnableCount + 'x), sample ' + age,
             'rate ' + c.aimRightRate.toFixed(0) + '/' + c.aimUpRate.toFixed(0) + ' dps',
-            'mode ' + this.mode + ', source ' + this.source + ', hook ' + (channel ? (channel._bxGyroHooked ? 'yes' : 'no') : 'no channel'),
+            'mode ' + this.mode + ', source ' + this.source + (this.source === GyroSource.AUTO ? ' (' + (this.selectActiveSample() === this.controllerState ? 'controller' : 'device') + ')' : '') + ', output ' + (this.isTouchAiming ? 'touch' : 'stick') + ', hook ' + (channel ? (channel._bxGyroHooked ? 'yes' : 'no') : 'no channel'),
             'sent ' + this.injectedPacketCount + ', stick ' + this.lastSentGx.toFixed(2) + '/' + this.lastSentGy.toFixed(2) + (this.pauseReason ? ', paused: ' + this.pauseReason : ''),
         ].join(' | ');
+    }
+
+    /** Controllers known to the native host. `gyro: false` = the system exposes no gyroscope for it */
+    setHostControllers(controllers: HostController[]) {
+        this.hostControllers = controllers;
+        BxEventBus.Stream.emit('gyro.sensor.status', {});
+    }
+
+    getHostControllers(): HostController[] {
+        return this.hostControllers;
+    }
+
+    /** Whether the gyro drags on the screen instead of moving a stick */
+    private shouldUseTouch(): boolean {
+        if (this.output !== GyroOutput.AUTO) {
+            return this.output === GyroOutput.TOUCH;
+        }
+
+        // AUTO: only games with their own touch UI, and only while they are being played by touch
+        if (!STATES.currentStream.titleInfo?.details?.hasNativeTouchSupport) {
+            return false;
+        }
+        if (this.touch.lastTouchAt === 0 && this.lastPhysicalInputAt === 0) {
+            const gamepads = window.navigator.getGamepads ? Array.from(window.navigator.getGamepads()) : [];
+            return STATES.userAgent.capabilities.touch && !gamepads.some(gp => gp && gp.connected && !isMotionSensorSubGamepad(gp));
+        }
+        return this.touch.lastTouchAt > this.lastPhysicalInputAt;
     }
 
     getSource(): GyroSource {
@@ -330,6 +408,7 @@ export class GyroManager {
         }
 
         this.source = getStreamPref(StreamPref.GYRO_SOURCE);
+        this.output = getStreamPref(StreamPref.GYRO_OUTPUT);
         this.stick = getStreamPref(StreamPref.GYRO_STICK);
         this.behavior = getStreamPref(StreamPref.GYRO_BEHAVIOR);
         this.axes = getStreamPref(StreamPref.GYRO_AXES);
@@ -471,9 +550,8 @@ export class GyroManager {
             this.neutralPitchDeg = pitchDeg;
             this.needsRecenter = false;
 
-            sample.biasRight = sample.aimRightRate;
-            sample.biasUp = sample.aimUpRate;
-            sample.biasRoll = sample.rollRightRate;
+            // The sensor's offset is learned in updateBiasAndRates() while it rests. Taking the current rate
+            // for it here would turn any movement made at this moment into a permanent drift.
         } else {
             this.needsRecenter = true;
         }
@@ -488,10 +566,15 @@ export class GyroManager {
 
     feedExternalSample = (data: ExternalGyroSample) => {
         const isController = data.source !== 'device';
+        if (isController && this.openedHidDevices.size > 0 && performance.now() - this.hidLastSampleAt < 500) {
+            // The same controller is already being read through HID
+            return;
+        }
         const target = isController ? this.controllerState : this.deviceState;
 
         if (isController) {
             this.activeControllerMethod = 'bridge';
+            data.name && (this.activeControllerName = data.name);
         }
 
         const rightRate = -(data.wy ?? 0);
@@ -501,27 +584,41 @@ export class GyroManager {
         this.updateBiasAndRates(target, rightRate, upRate, rollRate);
 
         if (typeof data.gx === 'number' && typeof data.gy === 'number' && typeof data.gz === 'number') {
-            target.gx = data.gx;
-            target.gy = data.gy;
-            target.gz = data.gz;
-            target.hasGravity = true;
+            const norm = Math.sqrt(data.gx * data.gx + data.gy * data.gy + data.gz * data.gz);
+            if (norm > 0.2) {
+                const smooth = target.hasGravity ? 0.55 : 1;
+                target.gx += (data.gx / norm - target.gx) * smooth;
+                target.gy += (data.gy / norm - target.gy) * smooth;
+                target.gz += (data.gz / norm - target.gz) * smooth;
+                target.hasGravity = true;
+            }
         }
 
         target.lastTimestamp = performance.now();
+        if (this.needsRecenter) {
+            this.recalibrate(false);
+        }
     }
 
     private updateBiasAndRates(state: SampleState, rightRate: number, upRate: number, rollRate: number) {
-        const mag = Math.abs(rightRate) + Math.abs(upRate) + Math.abs(rollRate);
-        if (mag < 3.5) {
-            state.stillFrames++;
-            if (state.stillFrames > 20) {
-                const alpha = 0.03;
+        const now = performance.now();
+        const still = Math.abs(rightRate - state.refRight) < STILL_JITTER_DPS
+            && Math.abs(upRate - state.refUp) < STILL_JITTER_DPS
+            && Math.abs(rollRate - state.refRoll) < STILL_JITTER_DPS;
+        if (!still || state.stillSince === 0) {
+            state.refRight = rightRate;
+            state.refUp = upRate;
+            state.refRoll = rollRate;
+            state.stillSince = now;
+        } else {
+            const mag = Math.abs(rightRate) + Math.abs(upRate) + Math.abs(rollRate);
+            const large = mag >= LARGE_BIAS_DPS;
+            if (now - state.stillSince > (large ? LARGE_BIAS_STILL_MS : STILL_MS) && mag < LARGE_BIAS_MAX_DPS) {
+                const alpha = large ? 0.15 : 0.03;
                 state.biasRight += (rightRate - state.biasRight) * alpha;
                 state.biasUp += (upRate - state.biasUp) * alpha;
                 state.biasRoll += (rollRate - state.biasRoll) * alpha;
             }
-        } else {
-            state.stillFrames = 0;
         }
 
         state.aimRightRate = rightRate - state.biasRight;
@@ -743,6 +840,16 @@ export class GyroManager {
             BxLogger.info(this.LOG_TAG, 'Opened WebHID gyro controller:', this.activeControllerName);
         } catch (e) {
             BxLogger.warning(this.LOG_TAG, 'Failed to open WebHID controller', e);
+
+            // A controller that has just connected may not be readable yet
+            const failures = (this.hidOpenFailures.get(device) || 0) + 1;
+            this.hidOpenFailures.set(device, failures);
+            if (failures <= HID_OPEN_RETRIES) {
+                window.setTimeout(async () => {
+                    const devices: any[] = await this.getNavHid()?.getDevices().catch(() => []) ?? [];
+                    devices.includes(device) && this.openHidDevice(device);
+                }, HID_OPEN_RETRY_MS);
+            }
         }
     }
 
@@ -867,7 +974,7 @@ export class GyroManager {
             }
         }
 
-        this.controllerState.lastTimestamp = performance.now();
+        this.controllerState.lastTimestamp = this.hidLastSampleAt = performance.now();
     }
 
     private pollGamepadMotionSensors() {
@@ -941,7 +1048,11 @@ export class GyroManager {
             return deviceFresh ? this.deviceState : null;
         }
 
-        // AUTO: prefer controller gyro if actively streaming samples, else device gyro
+        // AUTO: with both alive follow the one that is being moved to aim. A controller clamped to the phone moves
+        // together with it: the phone's sensor is used then, it is the better one on those controllers
+        if (controllerFresh && deviceFresh) {
+            return this.autoPrefersController ? this.controllerState : this.deviceState;
+        }
         if (controllerFresh) {
             return this.controllerState;
         }
@@ -949,6 +1060,30 @@ export class GyroManager {
             return this.deviceState;
         }
         return null;
+    }
+
+    /** Once per frame: collects evidence for the AUTO source */
+    private updateAutoSource() {
+        const now = performance.now();
+        if (this.source !== GyroSource.AUTO || now - this.controllerState.lastTimestamp > 500 || now - this.deviceState.lastTimestamp > 500) {
+            return;
+        }
+
+        const speed = (s: SampleState) => Math.hypot(s.aimRightRate, s.aimUpRate, s.rollRightRate);
+        const controller = speed(this.controllerState);
+        const device = speed(this.deviceState);
+        if (device > 15) {
+            this.autoEvidence = Math.max(-AUTO_EVIDENCE_FRAMES, this.autoEvidence - 1);
+        } else if (controller > 15 && device < 5) {
+            this.autoEvidence = Math.min(AUTO_EVIDENCE_FRAMES, this.autoEvidence + 1);
+        }
+
+        const prefersController = this.autoEvidence === AUTO_EVIDENCE_FRAMES ? true
+            : (this.autoEvidence === -AUTO_EVIDENCE_FRAMES ? false : this.autoPrefersController);
+        if (prefersController !== this.autoPrefersController) {
+            this.autoPrefersController = prefersController;
+            this.needsRecenter = true;
+        }
     }
 
     private computeTiltAngles(sample: SampleState): { rollDeg: number; pitchDeg: number } {
@@ -993,6 +1128,11 @@ export class GyroManager {
             return true;
         }
 
+        // There is no trigger when playing by touch: aim only while a finger is aiming
+        if (this.isTouchAiming) {
+            return this.touch.hasCarrier;
+        }
+
         // Check triggers from both xCloud packet and live physical gamepad
         let lt = baseGamepad.LeftTrigger || 0;
         let rt = baseGamepad.RightTrigger || 0;
@@ -1015,6 +1155,42 @@ export class GyroManager {
         }
 
         return false;
+    }
+
+    /** Turn rates in deg/s: right around the vertical, up around the horizon */
+    private computeAimRates(sample: SampleState): [number, number] {
+        let horizDegPerSec: number;
+        if (sample === this.controllerState && sample.hasGravity) {
+            // "Player space" (as in Steam Input / native games): gravity only decides the direction of the turn
+            // and how the yaw and roll axes mix, while the amount comes from the rotation the hands actually
+            // made. Projecting onto gravity alone ("world space") shrinks a wrist turn by the cosine of how far
+            // the controller is tilted, so turning it in place felt weaker than turning the whole body.
+            const worldYaw = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz;
+            const planar = Math.sqrt(sample.aimRightRate * sample.aimRightRate + sample.rollRightRate * sample.rollRightRate);
+            horizDegPerSec = Math.sign(worldYaw) * Math.min(Math.abs(worldYaw) * PLAYER_SPACE_YAW_RELAX, planar);
+        } else if (sample.hasGravity) {
+            // Phone: turn rate around the real-world vertical axis (angular velocity projected onto gravity),
+            // the same whether it is held upright, tilted back or flat
+            horizDegPerSec = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz - sample.aimUpRate * sample.gx;
+        } else {
+            // No accelerometer: yaw around the face of the device is all we can use
+            horizDegPerSec = sample.aimRightRate;
+        }
+        return [horizDegPerSec, sample.aimUpRate];
+    }
+
+    private tickTouch(active: boolean) {
+        this.pollGamepadMotionSensors();
+        const sample = active ? this.selectActiveSample() : null;
+        if (!sample) {
+            this.touch.release();
+            return;
+        }
+
+        let [right, up] = this.computeAimRates(sample);
+        right *= this.axes === GyroAxes.VERTICAL ? 0 : this.sensitivityX / 100 * (this.invertX ? -1 : 1);
+        up *= this.axes === GyroAxes.HORIZONTAL ? 0 : this.sensitivityY / 100 * (this.invertY ? -1 : 1);
+        this.touch.tick(right, up) && this.injectedPacketCount++;
     }
 
     private computeStickOutput(): [number, number] {
@@ -1065,24 +1241,7 @@ export class GyroManager {
             rawY = applyTiltDeadzone(rawY);
         } else {
             // Motion / Angular Velocity mode (Aiming / Camera)
-            let horizDegPerSec: number;
-            if (sample === this.controllerState && sample.hasGravity) {
-                // "Player space" (as in Steam Input / native games): gravity only decides the direction of the turn
-                // and how the yaw and roll axes mix, while the amount comes from the rotation the hands actually
-                // made. Projecting onto gravity alone ("world space") shrinks a wrist turn by the cosine of how far
-                // the controller is tilted, so turning it in place felt weaker than turning the whole body.
-                const worldYaw = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz;
-                const planar = Math.sqrt(sample.aimRightRate * sample.aimRightRate + sample.rollRightRate * sample.rollRightRate);
-                horizDegPerSec = Math.sign(worldYaw) * Math.min(Math.abs(worldYaw) * PLAYER_SPACE_YAW_RELAX, planar);
-            } else if (sample.hasGravity) {
-                // Phone: turn rate around the real-world vertical axis (angular velocity projected onto gravity),
-                // the same whether it is held upright, tilted back or flat
-                horizDegPerSec = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz - sample.aimUpRate * sample.gx;
-            } else {
-                // No accelerometer: yaw around the face of the device is all we can use
-                horizDegPerSec = sample.aimRightRate;
-            }
-            const vertDegPerSec = sample.aimUpRate;
+            const [horizDegPerSec, vertDegPerSec] = this.computeAimRates(sample);
 
             // At 100% sensitivity, 85 deg/s = 1.0 stick deflection
             const fullScaleDps = 85;
@@ -1180,6 +1339,13 @@ export class GyroManager {
         this.lastBaseGamepad = Object.assign({}, baseGp);
         this.hasSeenGamepadPacket = true;
         this.lastExternalPacketTime = performance.now();
+        if (!baseGp.Virtual && hasInput(baseGp)) {
+            this.lastPhysicalInputAt = this.lastExternalPacketTime;
+        }
+
+        if (this.mode !== GyroMode.OFF && this.shouldUseTouch()) {
+            return origSend(timestamp, gamepads);
+        }
 
         const active = this.shouldApplyGyro(this.lastBaseGamepad);
         if (active && !this.wasApplyingGyro) {
@@ -1255,6 +1421,7 @@ export class GyroManager {
     }
 
     private resetStickToNeutral() {
+        this.touch.release();
         this.smoothX = 0;
         this.smoothY = 0;
 
@@ -1277,6 +1444,21 @@ export class GyroManager {
         this.rafId = window.requestAnimationFrame(this.onAnimationFrame);
 
         const channel = this.ensureInputChannelHooked();
+        this.touch.hook();
+        this.updateAutoSource();
+
+        const touchAiming = this.shouldUseTouch();
+        if (touchAiming !== this.isTouchAiming) {
+            // Let go of whatever the previous output was holding
+            this.isTouchAiming = touchAiming;
+            this.wasApplyingGyro = false;
+            this.resetStickToNeutral();
+        }
+        if (touchAiming) {
+            this.tickTouch(this.shouldApplyGyro(this.lastBaseGamepad));
+            return;
+        }
+
         const origSend = channel?._bxOrigSendGamepadInput;
         if (!origSend) {
             return;
@@ -1344,6 +1526,8 @@ export class GyroManager {
             }
         } else {
             this.stopDeviceListeners();
+            this.touch.release();
+            this.isTouchAiming = false;
             if (this.rafId !== null) {
                 window.cancelAnimationFrame(this.rafId);
                 this.rafId = null;
@@ -1366,6 +1550,9 @@ export class GyroManager {
         this.virtualConnectedOnce = false;
         this.lastBaseGamepad = generateVirtualControllerMapping(0);
         this.needsRecenter = true;
+        this.lastPhysicalInputAt = 0;
+        this.isTouchAiming = false;
+        this.touch.reset();
     }
 
     private setupEvents() {

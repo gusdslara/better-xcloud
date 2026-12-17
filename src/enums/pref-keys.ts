@@ -1,5 +1,5 @@
 import type { BaseSettingsStorage } from "@/utils/settings-storages/base-settings-storage";
-import type { BlockFeature, CodecProfile, DeviceVibrationMode, GameBarPosition, GyroAxes, GyroBehavior, GyroMode, GyroSource, GyroStick, LoadingScreenRocket, NativeMkbMode, StreamPlayerType, StreamResolution, StreamStat, StreamStatPosition, StreamVideoProcessing, StreamVideoProcessingMode, TouchControllerMode, TouchControllerStyleCustom, TouchControllerStyleStandard, UiLayout, UiSection, UiTheme, VideoPosition, VideoPowerPreference, VideoRatio } from "./pref-values"
+import type { BlockFeature, CodecProfile, DeviceVibrationMode, GameBarPosition, GyroAxes, GyroBehavior, GyroMode, GyroOutput, GyroSource, GyroStick, LoadingScreenRocket, NativeMkbMode, StreamPlayerType, StreamResolution, StreamStat, StreamStatPosition, StreamVideoProcessing, StreamVideoProcessingMode, TouchControllerMode, TouchControllerStyleCustom, TouchControllerStyleStandard, UiLayout, UiSection, UiTheme, VideoPosition, VideoPowerPreference, VideoRatio } from "./pref-values"
 
 export const enum StorageKey {
     GLOBAL = 'BetterXcloud',
@@ -146,6 +146,7 @@ export const enum StreamPref {
 
     GYRO_MODE = 'gyro.mode',
     GYRO_SOURCE = 'gyro.source',
+    GYRO_OUTPUT = 'gyro.output',
     GYRO_STICK = 'gyro.stick',
     GYRO_BEHAVIOR = 'gyro.behavior',
     GYRO_AXES = 'gyro.axes',
@@ -204,6 +205,7 @@ export type StreamPrefTypeMap = {
     [StreamPref.GYRO_INVERT_X]: boolean;
     [StreamPref.GYRO_INVERT_Y]: boolean;
     [StreamPref.GYRO_MODE]: GyroMode;
+    [StreamPref.GYRO_OUTPUT]: GyroOutput;
     [StreamPref.GYRO_SENSITIVITY_X]: number;
     [StreamPref.GYRO_SENSITIVITY_Y]: number;
     [StreamPref.GYRO_SOURCE]: GyroSource;
@@ -306,6 +308,7 @@ export const ALL_PREFS: {
         StreamPref.GYRO_INVERT_X,
         StreamPref.GYRO_INVERT_Y,
         StreamPref.GYRO_MODE,
+        StreamPref.GYRO_OUTPUT,
         StreamPref.GYRO_SENSITIVITY_X,
         StreamPref.GYRO_SENSITIVITY_Y,
         StreamPref.GYRO_SOURCE,

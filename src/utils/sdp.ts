@@ -102,10 +102,10 @@ export function patchSdpBitrate(sdp: string, video?: number, audio?: number) {
                 break;
             }
 
-            if (line.startsWith('m=')) {
-                // "b=AS:" line not found, add "b" line before "m="
+            // No "b=AS:" line: add it right after "i=" and "c=", where SDP wants it. Waiting for the next "m="
+            // to add it would skip the limit when this is the last media of the description.
+            if (!line.startsWith('b=')) {
                 lines.splice(lineNumber, 0, bLine);
-                // Stop
                 break;
             }
         }

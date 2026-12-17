@@ -10,8 +10,8 @@
 // @exclude      https://www.xbox.com/*/xbox-game-pass/play-day-one
 // @run-at       document-start
 // @grant        none
-// @updateURL    https://raw.githubusercontent.com/redphx/better-xcloud/typescript/dist/better-xcloud.meta.js
-// @downloadURL  https://github.com/redphx/better-xcloud/releases/latest/download/better-xcloud.user.js
+// @updateURL    https://raw.githubusercontent.com/gusdslara/better-xcloud/typescript/dist/better-xcloud.meta.js
+// @downloadURL  https://raw.githubusercontent.com/gusdslara/better-xcloud/typescript/dist/better-xcloud.user.js
 // ==/UserScript==
 "use strict";
 class BxLogger {
@@ -105,6 +105,7 @@ var ALL_PREFS = {
   "gyro.invertX",
   "gyro.invertY",
   "gyro.mode",
+  "gyro.output",
   "gyro.sensitivityX",
   "gyro.sensitivityY",
   "gyro.source",
@@ -734,6 +735,66 @@ var SUPPORTED_LANGUAGES = {
   ,
   ,
   () => "Ao segurar RT"
+ ],
+ "gyro-no-sensor": [
+  () => "no gyroscope available",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "sin giroscopio disponible",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "sem giroscópio disponível"
+ ],
+ "gyro-output": [
+  () => "Output",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "Salida",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "Saída"
+ ],
+ "gyro-output-stick": [
+  () => "Analog stick",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "Stick analógico",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "Analógico"
+ ],
+ "gyro-output-touch": [
+  () => "Touch (drag on screen)",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "Táctil (arrastrar en pantalla)",
+  ,
+  ,
+  ,
+  ,
+  ,
+  () => "Toque (arrastar na tela)"
  ],
  "gyro-recenter": [
   () => "Recenter / Calibrate",
@@ -2645,6 +2706,16 @@ class StreamSettingsStorage extends BaseSettingsStorage {
     auto: t("auto"),
     device: t("device"),
     controller: t("controller")
+   }
+  },
+  "gyro.output": {
+   requiredVariants: "full",
+   label: t("gyro-output"),
+   default: "auto",
+   options: {
+    auto: t("auto"),
+    stick: t("gyro-output-stick"),
+    touch: t("gyro-output-touch")
    }
   },
   "gyro.stick": {
@@ -4841,7 +4912,123 @@ class XboxApi {
   return XboxApi.CACHED_TITLES[xboxTitleId] = title, title;
  }
 }
-var HID_FILTERS = [
+var SOURCE = "bxGyro", POINTER_ID = 4242, ANCHOR = [0.55, 0.45], MIN = [0.15, 0.08], MAX = [0.95, 0.85], PER_DEG = 0.004, ASPECT = 1.7777777777777777, IDLE_MS = 120, CARRIER_MIN_X = 0.45, NOISE_DPS = 1.2, clamp = (val, min, max) => val < min ? min : val > max ? max : val;
+class GyroTouch {
+ isRiding;
+ fingers = new Map;
+ down = !1;
+ px = 0;
+ py = 0;
+ rx = 0;
+ ry = 0;
+ movedAt = 0;
+ tickAt = 0;
+ lastTouchAt = 0;
+ constructor(isRiding) {
+  this.isRiding = isRiding;
+ }
+ get hasCarrier() {
+  for (let finger of this.fingers.values())
+   if (finger.carrier) return !0;
+  return !1;
+ }
+ hook() {
+  let channel = window.BX_EXPOSED?.inputChannel;
+  if (!channel || typeof channel.queuePointerInput !== "function") return null;
+  if (!channel._bxGyroQueuePointer) {
+   let orig = channel.queuePointerInput.bind(channel);
+   channel._bxGyroQueuePointer = orig, channel.queuePointerInput = (timestamp, events) => {
+    if (Array.isArray(events)) try {
+      events = events.map(this.onRealPointer);
+     } catch (e) {
+      BxLogger.warning("GyroTouch", e);
+     }
+    return orig(timestamp, events);
+   };
+  }
+  return channel._bxGyroQueuePointer;
+ }
+ shifted(finger, type) {
+  return {
+   pointerId: finger.id,
+   type,
+   x: clamp(finger.x + finger.ox * finger.cw, 0, finger.cw),
+   y: clamp(finger.y + finger.oy * finger.ch, 0, finger.ch),
+   width: finger.width,
+   height: finger.height,
+   pressure: finger.pressure,
+   twist: finger.twist,
+   clientWidth: finger.cw,
+   clientHeight: finger.ch
+  };
+ }
+ onRealPointer = (ev) => {
+  if (!ev || ev.pointerId === POINTER_ID) return ev;
+  this.lastTouchAt = performance.now();
+  let $video = document.querySelector("#game-stream video"), cw = ev.clientWidth || $video?.scrollWidth || window.innerWidth, ch = ev.clientHeight || $video?.scrollHeight || window.innerHeight, finger = this.fingers.get(ev.pointerId);
+  if (ev.type === "pointerdown" || !finger) finger = { id: ev.pointerId, carrier: ev.x / cw > CARRIER_MIN_X, ox: 0, oy: 0 }, this.fingers.set(ev.pointerId, finger), finger.carrier && this.lift();
+  if (Object.assign(finger, {
+   x: ev.x,
+   y: ev.y,
+   cw,
+   ch,
+   width: ev.width,
+   height: ev.height,
+   pressure: ev.pressure,
+   twist: ev.twist
+  }), ev.type === "pointerup" || ev.type === "pointercancel")
+   this.fingers.delete(ev.pointerId);
+  let moved = finger.ox !== 0 || finger.oy !== 0;
+  return finger.carrier && (moved || this.isRiding()) ? this.shifted(finger, ev.type) : ev;
+ };
+ pointer(type) {
+  let session = window.BX_EXPOSED?.streamSession;
+  if (!session || typeof session.onVirtualPointerInput !== "function") return;
+  try {
+   session.onVirtualPointerInput(SOURCE, performance.now(), {
+    pointerId: POINTER_ID,
+    type,
+    x: this.px,
+    y: this.py,
+    width: 0.02,
+    height: 0.02,
+    pressure: type === "pointerup" ? 0 : 0.5,
+    twist: 0,
+    clientWidth: 1,
+    clientHeight: 1
+   });
+  } catch (e) {
+   BxLogger.warning("GyroTouch", e);
+  }
+ }
+ lift() {
+  if (this.down) this.down = !1, this.pointer("pointerup");
+ }
+ release() {
+  this.lift(), this.rx = this.ry = 0, this.tickAt = 0;
+ }
+ reset() {
+  this.release(), this.fingers.clear(), this.lastTouchAt = 0;
+ }
+ tick(rightRate, upRate) {
+  let now = performance.now(), dt = this.tickAt ? clamp((now - this.tickAt) / 1000, 0, 0.05) : 0;
+  this.tickAt = now;
+  let queue = this.hook();
+  if (this.rx += (rightRate - this.rx) * 0.6, this.ry += (upRate - this.ry) * 0.6, Math.hypot(this.rx, this.ry) < NOISE_DPS) return this.down && now - this.movedAt > IDLE_MS && this.lift(), !1;
+  this.movedAt = now;
+  let dx = this.rx * PER_DEG * dt, dy = -this.ry * PER_DEG * ASPECT * dt, carried = !1;
+  if (queue) for (let finger of this.fingers.values()) {
+    if (!finger.carrier) continue;
+    carried = !0, finger.ox = clamp(finger.ox + dx, 0.02 - finger.x / finger.cw, 0.98 - finger.x / finger.cw), finger.oy = clamp(finger.oy + dy, 0.02 - finger.y / finger.ch, 0.98 - finger.y / finger.ch), queue(now, [this.shifted(finger, "pointermove")]);
+   }
+  if (carried) return this.lift(), !0;
+  if (!this.down) return this.px = ANCHOR[0], this.py = ANCHOR[1], this.down = !0, this.pointer("pointerdown"), !0;
+  this.px += dx, this.py += dy;
+  let out = this.px < MIN[0] || this.px > MAX[0] || this.py < MIN[1] || this.py > MAX[1];
+  return this.px = clamp(this.px, MIN[0], MAX[0]), this.py = clamp(this.py, MIN[1], MAX[1]), this.pointer("pointermove"), out && this.lift(), !0;
+ }
+}
+var CONTROLLER_GAIN = 0.75, CONTROLLER_SLOW_GAIN = 0.55, CONTROLLER_FAST_DPS = 60, PLAYER_SPACE_YAW_RELAX = 2, DEADZONE_PUSH = 0.08, DEADZONE_PUSH_FADE = 0.15, STILL_JITTER_DPS = 1.5, STILL_MS = 350, LARGE_BIAS_DPS = 3.5, LARGE_BIAS_MAX_DPS = 60, LARGE_BIAS_STILL_MS = 1500, AUTO_EVIDENCE_FRAMES = 20, HID_OPEN_RETRY_MS = 3000, HID_OPEN_RETRIES = 10, HID_FILTERS = [
  { vendorId: 1356, productId: 3302 },
  { vendorId: 1356, productId: 3570 },
  { vendorId: 1356, productId: 1476 },
@@ -4867,11 +5054,14 @@ function createEmptySampleState() {
   biasRight: 0,
   biasUp: 0,
   biasRoll: 0,
-  stillFrames: 0,
+  refRight: 0,
+  refUp: 0,
+  refRoll: 0,
+  stillSince: 0,
   lastTimestamp: 0
  };
 }
-function clamp(val, min, max) {
+function clamp2(val, min, max) {
  return val < min ? min : val > max ? max : val;
 }
 function unwrapAngleDelta(curr, prev) {
@@ -4881,6 +5071,9 @@ function unwrapAngleDelta(curr, prev) {
  while (delta < -180)
   delta += 360;
  return delta;
+}
+function hasInput(gp) {
+ return Math.hypot(gp.LeftThumbXAxis || 0, gp.LeftThumbYAxis || 0) > 0.25 || Math.hypot(gp.RightThumbXAxis || 0, gp.RightThumbYAxis || 0) > 0.25 || !!(gp.A || gp.B || gp.X || gp.Y || gp.LeftShoulder || gp.RightShoulder || gp.LeftTrigger || gp.RightTrigger || gp.DPadUp || gp.DPadDown || gp.DPadLeft || gp.DPadRight || gp.LeftThumb || gp.RightThumb || gp.View || gp.Menu);
 }
 class GyroManager {
  static instance;
@@ -4912,11 +5105,28 @@ class GyroManager {
  lastExternalPacketTime = 0;
  openedHidDevices = new Set;
  switchPacketNumber = 0;
+ hidOpenFailures = new WeakMap;
+ hidReportCount = 0;
+ hidLastReportId = -1;
+ hidLastSampleAt = 0;
+ hidZeroImuStreak = 0;
+ hidImuEnableAt = 0;
+ hidImuEnableCount = 0;
+ injectedPacketCount = 0;
+ outputIsMotion = !0;
+ pauseReason = "";
  activeControllerMethod = null;
  activeControllerName = null;
+ hostControllers = [];
+ autoPrefersController = !0;
+ autoEvidence = 0;
+ touch = new GyroTouch(() => this.isTouchAiming);
+ isTouchAiming = !1;
+ lastPhysicalInputAt = 0;
  mode = "off";
  lastActiveNonOffMode = "on";
  source = "auto";
+ output = "auto";
  stick = "rs";
  behavior = "auto";
  axes = "auto";
@@ -4926,7 +5136,7 @@ class GyroManager {
  invertX = !1;
  invertY = !1;
  constructor() {
-  BxLogger.info(this.LOG_TAG, "constructor()"), this.probeDeviceSensorOnce(), this.refreshSettings(), this.setupEvents(), this.initWebHidAutoConnect();
+  BxLogger.info(this.LOG_TAG, "constructor()"), GyroManager.instance = this, this.probeDeviceSensorOnce(), this.refreshSettings(), this.setupEvents(), this.initWebHidAutoConnect();
  }
  probeDeviceSensorOnce() {
   if (!this.hasDeviceSensorSupport()) return;
@@ -4970,12 +5180,40 @@ class GyroManager {
   return {
    deviceApiSupported: this.hasDeviceSensorSupport(),
    deviceReceiving,
-   controllerGamepadDetected: controllerGamepadDetected || this.openedHidDevices.size > 0,
+   controllerGamepadDetected: controllerGamepadDetected || this.openedHidDevices.size > 0 || this.hostControllers.some((c) => c.gyro),
    controllerGyroActive: this.openedHidDevices.size > 0 || motionSubGamepadFound || controllerRecent,
    controllerMethod: method,
-   controllerName: this.activeControllerName || detectedGamepadName,
+   controllerName: this.activeControllerName || this.hostControllers.find((c) => c.gyro)?.name || detectedGamepadName,
    webHidSupported: this.hasWebHidSupport()
   };
+ }
+ getDebugLine() {
+  let c = this.controllerState, channel = window.BX_EXPOSED?.inputChannel, age = c.lastTimestamp > 0 ? Math.round(performance.now() - c.lastTimestamp) + "ms" : "never";
+  return [
+   "hid " + this.openedHidDevices.size + " dev, " + this.hidReportCount + " reports, id 0x" + (this.hidLastReportId < 0 ? "--" : this.hidLastReportId.toString(16)),
+   "imu " + (this.hidZeroImuStreak > 30 ? "OFF" : "ok") + " (re-enabled " + this.hidImuEnableCount + "x), sample " + age,
+   "rate " + c.aimRightRate.toFixed(0) + "/" + c.aimUpRate.toFixed(0) + " dps",
+   "mode " + this.mode + ", source " + this.source + (this.source === "auto" ? " (" + (this.selectActiveSample() === this.controllerState ? "controller" : "device") + ")" : "") + ", output " + (this.isTouchAiming ? "touch" : "stick") + ", hook " + (channel ? channel._bxGyroHooked ? "yes" : "no" : "no channel"),
+   "sent " + this.injectedPacketCount + ", stick " + this.lastSentGx.toFixed(2) + "/" + this.lastSentGy.toFixed(2) + (this.pauseReason ? ", paused: " + this.pauseReason : "")
+  ].join(" | ");
+ }
+ setHostControllers(controllers) {
+  this.hostControllers = controllers, BxEventBus.Stream.emit("gyro.sensor.status", {});
+ }
+ getHostControllers() {
+  return this.hostControllers;
+ }
+ shouldUseTouch() {
+  if (this.output !== "auto") return this.output === "touch";
+  if (!STATES.currentStream.titleInfo?.details?.hasNativeTouchSupport) return !1;
+  if (this.touch.lastTouchAt === 0 && this.lastPhysicalInputAt === 0) {
+   let gamepads = window.navigator.getGamepads ? Array.from(window.navigator.getGamepads()) : [];
+   return STATES.userAgent.capabilities.touch && !gamepads.some((gp) => gp && gp.connected && !isMotionSensorSubGamepad(gp));
+  }
+  return this.touch.lastTouchAt > this.lastPhysicalInputAt;
+ }
+ getSource() {
+  return this.source;
  }
  isEnabled() {
   return this.mode !== "off";
@@ -4985,7 +5223,7 @@ class GyroManager {
  }
  refreshSettings = () => {
   if (this.mode = getStreamPref("gyro.mode"), this.mode !== "off") this.lastActiveNonOffMode = this.mode;
-  this.source = getStreamPref("gyro.source"), this.stick = getStreamPref("gyro.stick"), this.behavior = getStreamPref("gyro.behavior"), this.axes = getStreamPref("gyro.axes"), this.sensitivityX = getStreamPref("gyro.sensitivityX"), this.sensitivityY = getStreamPref("gyro.sensitivityY"), this.deadzone = getStreamPref("gyro.deadzone"), this.invertX = getStreamPref("gyro.invertX"), this.invertY = getStreamPref("gyro.invertY"), this.updateRuntimeState(), BxEventBus.Stream.emit("gyro.state.changed", { enabled: this.isEnabled() }), BxEventBus.Stream.emit("gyro.updated", {});
+  this.source = getStreamPref("gyro.source"), this.output = getStreamPref("gyro.output"), this.stick = getStreamPref("gyro.stick"), this.behavior = getStreamPref("gyro.behavior"), this.axes = getStreamPref("gyro.axes"), this.sensitivityX = getStreamPref("gyro.sensitivityX"), this.sensitivityY = getStreamPref("gyro.sensitivityY"), this.deadzone = getStreamPref("gyro.deadzone"), this.invertX = getStreamPref("gyro.invertX"), this.invertY = getStreamPref("gyro.invertY"), this.updateRuntimeState(), BxEventBus.Stream.emit("gyro.state.changed", { enabled: this.isEnabled() }), BxEventBus.Stream.emit("gyro.updated", {});
  };
  async requestDevicePermissions() {
   if (this.devicePermissionGranted) return !0;
@@ -5029,8 +5267,16 @@ class GyroManager {
   let newMode = targetEnable ? this.lastActiveNonOffMode || "on" : "off";
   if (setStreamPref("gyro.mode", newMode, "direct"), this.refreshSettings(), targetEnable) this.recalibrate(!1);
   else this.resetStickToNeutral();
-  let stickLabel = this.stick === "ls" ? t("left-stick") : t("right-stick"), statusMsg = targetEnable ? `${t("enabled")} (${stickLabel})` : t("disabled");
+  let stickLabel = this.stick === "ls" ? t("left-stick") : t("right-stick"), statusMsg = targetEnable ? `${t("enabled")} (${stickLabel}, ${this.sourceLabel(this.source)})` : t("disabled");
   return Toast.show(`🎯 ${t("gyroscope")}`, statusMsg, { instant: !0 }), targetEnable;
+ }
+ sourceLabel(source) {
+  return source === "device" ? t("device") : source === "controller" ? t("controller") : t("auto");
+ }
+ cycleSource() {
+  let order = ["auto", "controller", "device"], next = order[(order.indexOf(this.source) + 1) % order.length];
+  if (setStreamPref("gyro.source", next, "direct"), this.refreshSettings(), next !== "controller") this.requestDevicePermissions();
+  return this.recalibrate(!1), Toast.show(t("gyro-source"), this.sourceLabel(next), { instant: !0 }), next;
  }
  switchTargetStick() {
   let nextStick = this.stick === "rs" ? "ls" : "rs";
@@ -5042,21 +5288,35 @@ class GyroManager {
   let sample = this.selectActiveSample();
   if (sample) {
    let { rollDeg, pitchDeg } = this.computeTiltAngles(sample);
-   this.neutralRollDeg = rollDeg, this.neutralPitchDeg = pitchDeg, this.needsRecenter = !1, sample.biasRight = sample.aimRightRate, sample.biasUp = sample.aimUpRate, sample.biasRoll = sample.rollRightRate;
+   this.neutralRollDeg = rollDeg, this.neutralPitchDeg = pitchDeg, this.needsRecenter = !1;
   } else this.needsRecenter = !0;
   if (this.smoothX = 0, this.smoothY = 0, showToast) Toast.show(`🎯 ${t("gyroscope")}`, t("gyro-recentered"), { instant: !0 });
  }
  feedExternalSample = (data) => {
-  let isController = data.source !== "device", target = isController ? this.controllerState : this.deviceState;
-  if (isController) this.activeControllerMethod = "bridge";
+  let isController = data.source !== "device";
+  if (isController && this.openedHidDevices.size > 0 && performance.now() - this.hidLastSampleAt < 500) return;
+  let target = isController ? this.controllerState : this.deviceState;
+  if (isController) this.activeControllerMethod = "bridge", data.name && (this.activeControllerName = data.name);
   let rightRate = -(data.wy ?? 0), upRate = data.wx ?? 0, rollRate = -(data.wz ?? 0);
-  if (this.updateBiasAndRates(target, rightRate, upRate, rollRate), typeof data.gx === "number" && typeof data.gy === "number" && typeof data.gz === "number") target.gx = data.gx, target.gy = data.gy, target.gz = data.gz, target.hasGravity = !0;
-  target.lastTimestamp = performance.now();
+  if (this.updateBiasAndRates(target, rightRate, upRate, rollRate), typeof data.gx === "number" && typeof data.gy === "number" && typeof data.gz === "number") {
+   let norm = Math.sqrt(data.gx * data.gx + data.gy * data.gy + data.gz * data.gz);
+   if (norm > 0.2) {
+    let smooth = target.hasGravity ? 0.55 : 1;
+    target.gx += (data.gx / norm - target.gx) * smooth, target.gy += (data.gy / norm - target.gy) * smooth, target.gz += (data.gz / norm - target.gz) * smooth, target.hasGravity = !0;
+   }
+  }
+  if (target.lastTimestamp = performance.now(), this.needsRecenter) this.recalibrate(!1);
  };
  updateBiasAndRates(state, rightRate, upRate, rollRate) {
-  if (Math.abs(rightRate) + Math.abs(upRate) + Math.abs(rollRate) < 3.5) {
-   if (state.stillFrames++, state.stillFrames > 20) state.biasRight += (rightRate - state.biasRight) * 0.03, state.biasUp += (upRate - state.biasUp) * 0.03, state.biasRoll += (rollRate - state.biasRoll) * 0.03;
-  } else state.stillFrames = 0;
+  let now = performance.now();
+  if (!(Math.abs(rightRate - state.refRight) < STILL_JITTER_DPS && Math.abs(upRate - state.refUp) < STILL_JITTER_DPS && Math.abs(rollRate - state.refRoll) < STILL_JITTER_DPS) || state.stillSince === 0) state.refRight = rightRate, state.refUp = upRate, state.refRoll = rollRate, state.stillSince = now;
+  else {
+   let mag = Math.abs(rightRate) + Math.abs(upRate) + Math.abs(rollRate), large = mag >= LARGE_BIAS_DPS;
+   if (now - state.stillSince > (large ? LARGE_BIAS_STILL_MS : STILL_MS) && mag < LARGE_BIAS_MAX_DPS) {
+    let alpha = large ? 0.15 : 0.03;
+    state.biasRight += (rightRate - state.biasRight) * alpha, state.biasUp += (upRate - state.biasUp) * alpha, state.biasRoll += (rollRate - state.biasRoll) * alpha;
+   }
+  }
   state.aimRightRate = rightRate - state.biasRight, state.aimUpRate = upRate - state.biasUp, state.rollRightRate = rollRate - state.biasRoll;
  }
  getScreenAngleRad() {
@@ -5139,11 +5399,16 @@ class GyroManager {
    device.addEventListener("inputreport", this.onHidInputReport), this.openedHidDevices.add(device), this.activeControllerMethod = "webhid", this.activeControllerName = device.productName || "HID Controller", BxLogger.info(this.LOG_TAG, "Opened WebHID gyro controller:", this.activeControllerName);
   } catch (e) {
    BxLogger.warning(this.LOG_TAG, "Failed to open WebHID controller", e);
+   let failures = (this.hidOpenFailures.get(device) || 0) + 1;
+   if (this.hidOpenFailures.set(device, failures), failures <= HID_OPEN_RETRIES) window.setTimeout(async () => {
+     (await this.getNavHid()?.getDevices().catch(() => []) ?? []).includes(device) && this.openHidDevice(device);
+    }, HID_OPEN_RETRY_MS);
   }
  }
  onHidInputReport = (e) => {
   let { data, reportId, device } = e;
   if (!data || !device) return;
+  this.hidReportCount++, this.hidLastReportId = reportId;
   let gxRaw = 0, gyRaw = 0, gzRaw = 0, axRaw = 0, ayRaw = 0, azRaw = 0, gyroScale = 16.384, accelScale = 8192, valid = !1;
   if (device.vendorId === 1356) {
    if (device.productId === 3302 || device.productId === 3570) {
@@ -5153,7 +5418,12 @@ class GyroManager {
    else if (reportId === 17 && data.byteLength >= 26) gxRaw = data.getInt16(14, !0), gyRaw = data.getInt16(16, !0), gzRaw = data.getInt16(18, !0), axRaw = data.getInt16(20, !0), ayRaw = data.getInt16(22, !0), azRaw = data.getInt16(24, !0), valid = !0;
   } else if (device.vendorId === 1406 && reportId === 48 && data.byteLength >= 24) {
    let swAx = data.getInt16(12, !0), swAy = data.getInt16(14, !0), swAz = data.getInt16(16, !0), swGx = data.getInt16(18, !0), swGy = data.getInt16(20, !0), swGz = data.getInt16(22, !0);
-   gxRaw = -swGy, gyRaw = swGz, gzRaw = -swGx, axRaw = -swAy, ayRaw = swAz, azRaw = -swAx, gyroScale = 14.285, accelScale = 4096, valid = !0;
+   if (!swAx && !swAy && !swAz && !swGx && !swGy && !swGz) {
+    let now = performance.now();
+    if (++this.hidZeroImuStreak > 30 && now - this.hidImuEnableAt > 1000) this.hidImuEnableAt = now, this.hidImuEnableCount++, this.sendSwitchSubcommand(device, 64, 1).catch(() => {});
+    return;
+   }
+   this.hidZeroImuStreak = 0, gxRaw = -swGy, gyRaw = swGz, gzRaw = -swGx, axRaw = -swAy, ayRaw = swAz, azRaw = -swAx, gyroScale = 14.285, accelScale = 4096, valid = !0;
   }
   if (!valid) return;
   let wx = gxRaw / gyroScale, wy = gyRaw / gyroScale, wz = gzRaw / gyroScale;
@@ -5163,7 +5433,7 @@ class GyroManager {
    let smooth = this.controllerState.hasGravity ? 0.55 : 1;
    if (this.controllerState.gx += (ax / norm - this.controllerState.gx) * smooth, this.controllerState.gy += (ay / norm - this.controllerState.gy) * smooth, this.controllerState.gz += (az / norm - this.controllerState.gz) * smooth, this.controllerState.hasGravity = !0, this.needsRecenter) this.recalibrate(!1);
   }
-  this.controllerState.lastTimestamp = performance.now();
+  this.controllerState.lastTimestamp = this.hidLastSampleAt = performance.now();
  };
  pollGamepadMotionSensors() {
   if (this.openedHidDevices.size > 0) return;
@@ -5193,9 +5463,19 @@ class GyroManager {
   let now = performance.now(), controllerFresh = this.controllerState.lastTimestamp > 0 && now - this.controllerState.lastTimestamp < 1500, deviceFresh = this.deviceState.lastTimestamp > 0 && now - this.deviceState.lastTimestamp < 1500;
   if (this.source === "controller") return controllerFresh ? this.controllerState : null;
   if (this.source === "device") return deviceFresh ? this.deviceState : null;
+  if (controllerFresh && deviceFresh) return this.autoPrefersController ? this.controllerState : this.deviceState;
   if (controllerFresh) return this.controllerState;
   if (deviceFresh) return this.deviceState;
   return null;
+ }
+ updateAutoSource() {
+  let now = performance.now();
+  if (this.source !== "auto" || now - this.controllerState.lastTimestamp > 500 || now - this.deviceState.lastTimestamp > 500) return;
+  let speed = (s) => Math.hypot(s.aimRightRate, s.aimUpRate, s.rollRightRate), controller = speed(this.controllerState), device = speed(this.deviceState);
+  if (device > 15) this.autoEvidence = Math.max(-AUTO_EVIDENCE_FRAMES, this.autoEvidence - 1);
+  else if (controller > 15 && device < 5) this.autoEvidence = Math.min(AUTO_EVIDENCE_FRAMES, this.autoEvidence + 1);
+  let prefersController = this.autoEvidence === AUTO_EVIDENCE_FRAMES ? !0 : this.autoEvidence === -AUTO_EVIDENCE_FRAMES ? !1 : this.autoPrefersController;
+  if (prefersController !== this.autoPrefersController) this.autoPrefersController = prefersController, this.needsRecenter = !0;
  }
  computeTiltAngles(sample) {
   if (sample.hasGravity) {
@@ -5209,10 +5489,11 @@ class GyroManager {
   return { rollDeg: 0, pitchDeg: 0 };
  }
  shouldApplyGyro(baseGamepad) {
-  if (!STATES.isPlaying || this.mode === "off") return !1;
-  if (window.BX_STREAM_SETTINGS?.xCloudPollingMode && window.BX_STREAM_SETTINGS.xCloudPollingMode !== "none") return !1;
-  if (this.isDialogOpen || window.BX_EXPOSED?.disableGamepadPolling) return !1;
+  if (this.pauseReason = "", !STATES.isPlaying || this.mode === "off") return this.pauseReason = this.mode === "off" ? "mode off" : "not playing", !1;
+  if (window.BX_STREAM_SETTINGS?.xCloudPollingMode && window.BX_STREAM_SETTINGS.xCloudPollingMode !== "none") return this.pauseReason = "menu (" + window.BX_STREAM_SETTINGS.xCloudPollingMode + ")", !1;
+  if (this.isDialogOpen || window.BX_EXPOSED?.disableGamepadPolling) return this.pauseReason = this.isDialogOpen ? "dialog" : "polling disabled", !1;
   if (this.mode === "on") return !0;
+  if (this.isTouchAiming) return this.touch.hasCarrier;
   let lt = baseGamepad.LeftTrigger || 0, rt = baseGamepad.RightTrigger || 0, gamepads = window.navigator.getGamepads ? window.navigator.getGamepads() : [];
   for (let gp of gamepads)
    if (gp && gp.connected && !GyroManager.isMotionSensorSubGamepad(gp) && gp.buttons.length >= 8) {
@@ -5222,6 +5503,25 @@ class GyroManager {
   if (this.mode === "lt") return lt >= 0.2;
   if (this.mode === "rt") return rt >= 0.2;
   return !1;
+ }
+ computeAimRates(sample) {
+  let horizDegPerSec;
+  if (sample === this.controllerState && sample.hasGravity) {
+   let worldYaw = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz, planar = Math.sqrt(sample.aimRightRate * sample.aimRightRate + sample.rollRightRate * sample.rollRightRate);
+   horizDegPerSec = Math.sign(worldYaw) * Math.min(Math.abs(worldYaw) * PLAYER_SPACE_YAW_RELAX, planar);
+  } else if (sample.hasGravity) horizDegPerSec = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz - sample.aimUpRate * sample.gx;
+  else horizDegPerSec = sample.aimRightRate;
+  return [horizDegPerSec, sample.aimUpRate];
+ }
+ tickTouch(active) {
+  this.pollGamepadMotionSensors();
+  let sample = active ? this.selectActiveSample() : null;
+  if (!sample) {
+   this.touch.release();
+   return;
+  }
+  let [right, up] = this.computeAimRates(sample);
+  right *= this.axes === "y" ? 0 : this.sensitivityX / 100 * (this.invertX ? -1 : 1), up *= this.axes === "x" ? 0 : this.sensitivityY / 100 * (this.invertY ? -1 : 1), this.touch.tick(right, up) && this.injectedPacketCount++;
  }
  computeStickOutput() {
   this.pollGamepadMotionSensors();
@@ -5235,28 +5535,29 @@ class GyroManager {
    let applyTiltDeadzone = (v) => {
     let abs = Math.abs(v);
     if (abs <= dzNorm) return 0;
-    return (v < 0 ? -1 : 1) * clamp((abs - dzNorm) / Math.max(0.01, 1 - dzNorm), 0, 1);
+    return (v < 0 ? -1 : 1) * clamp2((abs - dzNorm) / Math.max(0.01, 1 - dzNorm), 0, 1);
    };
    rawX = applyTiltDeadzone(rawX), rawY = applyTiltDeadzone(rawY);
   } else {
-   let horizDegPerSec;
-   if (sample === this.deviceState && sample.hasGravity) horizDegPerSec = sample.aimRightRate * sample.gy + sample.rollRightRate * sample.gz - sample.aimUpRate * sample.gx;
-   else horizDegPerSec = sample.aimRightRate + 0.45 * sample.rollRightRate;
-   let vertDegPerSec = sample.aimUpRate, fullScaleDps = 85;
-   rawX = horizDegPerSec / fullScaleDps * sensX, rawY = vertDegPerSec / fullScaleDps * sensY;
+   let [horizDegPerSec, vertDegPerSec] = this.computeAimRates(sample), fullScaleDps = 85, gain = 0.011764705882352941;
+   if (sample === this.controllerState) {
+    let speed = Math.sqrt(horizDegPerSec * horizDegPerSec + vertDegPerSec * vertDegPerSec);
+    gain *= CONTROLLER_GAIN * (CONTROLLER_SLOW_GAIN + (1 - CONTROLLER_SLOW_GAIN) * clamp2(speed / CONTROLLER_FAST_DPS, 0, 1));
+   }
+   rawX = horizDegPerSec * gain * sensX, rawY = vertDegPerSec * gain * sensY;
    let mag = Math.sqrt(rawX * rawX + rawY * rawY), motionNoiseGate = Math.max(0.008, dzNorm * 0.5);
    if (mag < motionNoiseGate) rawX = 0, rawY = 0;
    else {
-    let rescaled = 0.08 + (mag - motionNoiseGate) / Math.max(0.01, 1 - motionNoiseGate) * 0.92, scale = Math.min(1, rescaled) / mag;
+    let scale = Math.min(1, (mag - motionNoiseGate) / Math.max(0.01, 1 - motionNoiseGate)) / mag;
     rawX *= scale, rawY *= scale;
    }
   }
-  if (effectiveAxes === "x") rawY = 0;
+  if (this.outputIsMotion = effectiveBehavior !== "tilt", effectiveAxes === "x") rawY = 0;
   else if (effectiveAxes === "y") rawX = 0;
   if (this.invertX) rawX = -rawX;
   if (this.invertY) rawY = -rawY;
   let smoothFactor = effectiveBehavior === "tilt" ? 0.65 : 0.7;
-  return this.smoothX = Math.abs(rawX) < 0.001 && Math.abs(this.smoothX) < 0.005 ? 0 : this.smoothX + (rawX - this.smoothX) * smoothFactor, this.smoothY = Math.abs(rawY) < 0.001 && Math.abs(this.smoothY) < 0.005 ? 0 : this.smoothY + (rawY - this.smoothY) * smoothFactor, [clamp(this.smoothX, -1, 1), clamp(this.smoothY, -1, 1)];
+  return this.smoothX = Math.abs(rawX) < 0.001 && Math.abs(this.smoothX) < 0.005 ? 0 : this.smoothX + (rawX - this.smoothX) * smoothFactor, this.smoothY = Math.abs(rawY) < 0.001 && Math.abs(this.smoothY) < 0.005 ? 0 : this.smoothY + (rawY - this.smoothY) * smoothFactor, [clamp2(this.smoothX, -1, 1), clamp2(this.smoothY, -1, 1)];
  }
  ensureInputChannelHooked() {
   let channel = window.BX_EXPOSED?.inputChannel;
@@ -5284,7 +5585,8 @@ class GyroManager {
     break;
    }
   let baseGp = gamepads[targetIdx];
-  this.lastBaseGamepad = Object.assign({}, baseGp), this.hasSeenGamepadPacket = !0, this.lastExternalPacketTime = performance.now();
+  if (this.lastBaseGamepad = Object.assign({}, baseGp), this.hasSeenGamepadPacket = !0, this.lastExternalPacketTime = performance.now(), !baseGp.Virtual && hasInput(baseGp)) this.lastPhysicalInputAt = this.lastExternalPacketTime;
+  if (this.mode !== "off" && this.shouldUseTouch()) return origSend(timestamp, gamepads);
   let active = this.shouldApplyGyro(this.lastBaseGamepad);
   if (active && !this.wasApplyingGyro) {
    if (this.mode === "lt" || this.mode === "rt") this.recalibrate(!1);
@@ -5292,21 +5594,28 @@ class GyroManager {
   if (this.wasApplyingGyro = active, !active) return this.lastSentGx = 0, this.lastSentGy = 0, origSend(timestamp, gamepads);
   let [gx, gy] = this.computeStickOutput();
   if (this.lastSentGx = gx, this.lastSentGy = gy, gx === 0 && gy === 0) return origSend(timestamp, gamepads);
-  let modifiedGp = this.buildGyroPacket(baseGp, gx, gy), outGamepads = gamepads.slice();
+  let modifiedGp = this.buildGyroPacket(baseGp, gx, gy);
+  this.injectedPacketCount++;
+  let outGamepads = gamepads.slice();
   return outGamepads[targetIdx] = modifiedGp, origSend(timestamp, outGamepads);
  }
  buildGyroPacket(base, gx, gy) {
   let packet = Object.assign({}, base);
   packet.Dirty = !0;
-  let stickBits;
-  if (this.stick === "ls") packet.LeftThumbXAxis = clamp((base.LeftThumbXAxis || 0) + gx, -1, 1), packet.LeftThumbYAxis = clamp((base.LeftThumbYAxis || 0) + gy, -1, 1), stickBits = PHYSICALITY_LEFT_STICK;
-  else packet.RightThumbXAxis = clamp((base.RightThumbXAxis || 0) + gx, -1, 1), packet.RightThumbYAxis = clamp((base.RightThumbYAxis || 0) + gy, -1, 1), stickBits = PHYSICALITY_RIGHT_STICK;
+  let left = this.stick === "ls", baseX = (left ? base.LeftThumbXAxis : base.RightThumbXAxis) || 0, baseY = (left ? base.LeftThumbYAxis : base.RightThumbYAxis) || 0, mag = Math.sqrt(gx * gx + gy * gy);
+  if (this.outputIsMotion && mag > 0) {
+   let baseMag = Math.sqrt(baseX * baseX + baseY * baseY), push = DEADZONE_PUSH * clamp2(1 - baseMag / DEADZONE_PUSH_FADE, 0, 1), scale = Math.min(1, push + mag * (1 - push)) / mag;
+   gx *= scale, gy *= scale;
+  }
+  let stickBits = left ? PHYSICALITY_LEFT_STICK : PHYSICALITY_RIGHT_STICK;
+  if (left) packet.LeftThumbXAxis = clamp2(baseX + gx, -1, 1), packet.LeftThumbYAxis = clamp2(baseY + gy, -1, 1);
+  else packet.RightThumbXAxis = clamp2(baseX + gx, -1, 1), packet.RightThumbYAxis = clamp2(baseY + gy, -1, 1);
   if (gx !== 0 || gy !== 0) if (this.outputFromController) packet.PhysicalPhysicality = (base.PhysicalPhysicality || 0) | stickBits;
    else packet.VirtualPhysicality = (base.VirtualPhysicality || 0) | stickBits;
   return packet;
  }
  resetStickToNeutral() {
-  this.smoothX = 0, this.smoothY = 0;
+  this.touch.release(), this.smoothX = 0, this.smoothY = 0;
   let origSend = this.ensureInputChannelHooked()?._bxOrigSendGamepadInput;
   if (origSend && (this.lastSentGx !== 0 || this.lastSentGy !== 0)) {
    this.lastSentGx = 0, this.lastSentGy = 0;
@@ -5320,7 +5629,15 @@ class GyroManager {
    return;
   }
   this.rafId = window.requestAnimationFrame(this.onAnimationFrame);
-  let origSend = this.ensureInputChannelHooked()?._bxOrigSendGamepadInput;
+  let channel = this.ensureInputChannelHooked();
+  this.touch.hook(), this.updateAutoSource();
+  let touchAiming = this.shouldUseTouch();
+  if (touchAiming !== this.isTouchAiming) this.isTouchAiming = touchAiming, this.wasApplyingGyro = !1, this.resetStickToNeutral();
+  if (touchAiming) {
+   this.tickTouch(this.shouldApplyGyro(this.lastBaseGamepad));
+   return;
+  }
+  let origSend = channel?._bxOrigSendGamepadInput;
   if (!origSend) return;
   let now = performance.now();
   if (now - this.lastExternalPacketTime < 10) return;
@@ -5337,7 +5654,7 @@ class GyroManager {
   if (!(Math.abs(gx - this.lastSentGx) > 0.002 || Math.abs(gy - this.lastSentGy) > 0.002) && !(gx !== 0 || gy !== 0)) return;
   this.ensureVirtualControllerRegistered();
   let packet = this.buildGyroPacket(this.lastBaseGamepad, gx, gy);
-  this.lastSentGx = gx, this.lastSentGy = gy, origSend(now, [packet]);
+  this.lastSentGx = gx, this.lastSentGy = gy, this.injectedPacketCount++, origSend(now, [packet]);
  };
  updateRuntimeState() {
   if (AppInterface && typeof AppInterface.setGyroEnabled === "function") try {
@@ -5347,11 +5664,11 @@ class GyroManager {
    if (this.source !== "controller") this.startDeviceListeners();
    else this.stopDeviceListeners();
    if (this.ensureInputChannelHooked(), this.rafId === null) this.rafId = window.requestAnimationFrame(this.onAnimationFrame);
-  } else if (this.stopDeviceListeners(), this.rafId !== null) window.cancelAnimationFrame(this.rafId), this.rafId = null;
+  } else if (this.stopDeviceListeners(), this.touch.release(), this.isTouchAiming = !1, this.rafId !== null) window.cancelAnimationFrame(this.rafId), this.rafId = null;
  }
  reset() {
   if (this.stopDeviceListeners(), this.rafId !== null) window.cancelAnimationFrame(this.rafId), this.rafId = null;
-  this.smoothX = 0, this.smoothY = 0, this.lastSentGx = 0, this.lastSentGy = 0, this.wasApplyingGyro = !1, this.hasSeenGamepadPacket = !1, this.virtualConnectedOnce = !1, this.lastBaseGamepad = generateVirtualControllerMapping(0), this.needsRecenter = !0;
+  this.smoothX = 0, this.smoothY = 0, this.lastSentGx = 0, this.lastSentGy = 0, this.wasApplyingGyro = !1, this.hasSeenGamepadPacket = !1, this.virtualConnectedOnce = !1, this.lastBaseGamepad = generateVirtualControllerMapping(0), this.needsRecenter = !0, this.lastPhysicalInputAt = 0, this.isTouchAiming = !1, this.touch.reset();
  }
  setupEvents() {
   BxEventBus.Stream.on("state.playing", () => {
@@ -5393,6 +5710,9 @@ class SettingsManager {
    onChangeUi: refreshGyroSettings
   },
   "gyro.source": {
+   onChangeUi: refreshGyroSettings
+  },
+  "gyro.output": {
    onChangeUi: refreshGyroSettings
   },
   "gyro.stick": {
@@ -8568,9 +8888,13 @@ class SettingsDialog extends NavigationDialog {
      }), updateStatusText = () => {
       let status = gyroManager.getSensorStatus(), devIcon = status.deviceReceiving ? "✅" : status.deviceApiSupported ? "⚪" : "❌", ctrlIcon = status.controllerGyroActive ? "✅" : status.controllerGamepadDetected ? "⚪" : "❌", ctrlDetail = "";
       if (status.controllerName) ctrlDetail = ` (${status.controllerName.replace(/\s*\(.*?\)\s*/g, "").trim()})`;
-      $statusText.textContent = `📱 ${t("device")}: ${devIcon}   |   🎮 ${t("controller")}: ${ctrlIcon}${ctrlDetail}`;
-     };
-     updateStatusText(), BxEventBus.Stream.on("gyro.sensor.status", updateStatusText), this.onMountedCallbacks.push(updateStatusText);
+      let hostControllers = gyroManager.getHostControllers();
+      if (!status.controllerGyroActive && hostControllers.length && !hostControllers.some((c) => c.gyro)) ctrlDetail = ` (${hostControllers[0].name}: ${t("gyro-no-sensor")})`;
+      $statusText.textContent = `📱 ${t("device")}: ${devIcon}   |   🎮 ${t("controller")}: ${ctrlIcon}${ctrlDetail}`, $debugText.textContent = gyroManager.getDebugLine();
+     }, $debugText = CE("div", {
+      style: "font-size: 0.7rem; opacity: 0.7; margin-bottom: 8px; line-height: 1.4; font-family: monospace; user-select: text;"
+     });
+     window.setInterval(() => $debugText.isConnected && $debugText.offsetParent && updateStatusText(), 500), updateStatusText(), BxEventBus.Stream.on("gyro.sensor.status", updateStatusText), this.onMountedCallbacks.push(updateStatusText);
      let buttons = [
       createButton({
        label: t("gyro-recenter"),
@@ -8581,7 +8905,7 @@ class SettingsDialog extends NavigationDialog {
        }
       })
      ];
-     if (gyroManager.hasWebHidSupport()) buttons.push(createButton({
+     if (gyroManager.hasWebHidSupport() && !("CLOUDPAD" in window)) buttons.push(createButton({
        label: t("gyro-connect-controller"),
        icon: BxIcon.CONTROLLER,
        style: 1 | 64 | 128,
@@ -8593,7 +8917,7 @@ class SettingsDialog extends NavigationDialog {
       class: "bx-settings-row",
       style: "display: flex; flex-direction: column; gap: 6px;",
       _nearby: { orientation: "vertical" }
-     }, $statusText, ...buttons);
+     }, $statusText, $debugText, ...buttons);
      $parent.appendChild($box);
     },
     {
@@ -8606,11 +8930,15 @@ class SettingsDialog extends NavigationDialog {
      }
     },
     {
-     pref: "gyro.stick",
+     pref: "gyro.source",
      multiLines: !0
     },
     {
-     pref: "gyro.source",
+     pref: "gyro.output",
+     multiLines: !0
+    },
+    {
+     pref: "gyro.stick",
      multiLines: !0
     },
     {
@@ -9479,7 +9807,10 @@ var BxExposed = {
  hasCustomNativeMkb: (productId) => BX_FLAGS.ForceNativeMkbTitles?.includes(productId),
  isGyroActive: () => GyroManager.getInstance().isActivelyPolling(),
  feedGyroData: (data) => GyroManager.getInstance().feedExternalSample(data),
- toggleGyro: (force) => GyroManager.getInstance().toggle(force)
+ gyroDebug: () => GyroManager.getInstance().getDebugLine(),
+ toggleGyro: (force) => GyroManager.getInstance().toggle(force),
+ setGyroControllers: (controllers) => GyroManager.getInstance().setHostControllers(controllers),
+ gyroSource: () => GyroManager.getInstance().getSource()
 };
 class XhomeInterceptor {
  static consoleAddrs = {};
@@ -10572,7 +10903,7 @@ function patchSdpBitrate(sdp, video, audio) {
     lines[lineNumber] = bLine;
     break;
    }
-   if (line.startsWith("m=")) {
+   if (!line.startsWith("b=")) {
     lines.splice(lineNumber, 0, bLine);
     break;
    }
@@ -11448,7 +11779,7 @@ class StreamUiHandler {
     let enabled = await GyroManager.getInstance().toggle();
     $btnGyro.classList.toggle("bx-stream-menu-button-on", enabled);
    }), $btnGyro?.addEventListener("contextmenu", (e) => {
-    e.preventDefault(), GyroManager.getInstance().switchTargetStick();
+    e.preventDefault(), GyroManager.getInstance().cycleSource();
    }), StreamUiHandler.$btnGyro = $btnGyro, !StreamUiHandler.gyroListenerBound)
     StreamUiHandler.gyroListenerBound = !0, BxEventBus.Stream.on("gyro.state.changed", (payload) => {
      StreamUiHandler.$btnGyro?.classList.toggle("bx-stream-menu-button-on", payload.enabled);

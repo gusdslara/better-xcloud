@@ -79,6 +79,13 @@ export const enum GyroSource {
     CONTROLLER = 'controller',
 }
 
+// What the gyro moves
+export const enum GyroOutput {
+    AUTO = 'auto',
+    STICK = 'stick',
+    TOUCH = 'touch',
+}
+
 export const enum GyroStick {
     RS = 'rs',
     LS = 'ls',

@@ -1,5 +1,5 @@
 import { StreamPref, StorageKey, type PrefTypeMap } from "@/enums/pref-keys";
-import { DeviceVibrationMode, GyroAxes, GyroBehavior, GyroMode, GyroSource, GyroStick, StreamPlayerType, StreamVideoProcessing, VideoPowerPreference, VideoRatio, VideoPosition, StreamStat, StreamStatPosition, StreamVideoProcessingMode } from "@/enums/pref-values";
+import { DeviceVibrationMode, GyroAxes, GyroBehavior, GyroMode, GyroOutput, GyroSource, GyroStick, StreamPlayerType, StreamVideoProcessing, VideoPowerPreference, VideoRatio, VideoPosition, StreamStat, StreamStatPosition, StreamVideoProcessingMode } from "@/enums/pref-values";
 import { STATES } from "../global";
 import { KeyboardShortcutDefaultId } from "../local-db/keyboard-shortcuts-table";
 import { MkbMappingDefaultPresetId } from "../local-db/mkb-mapping-presets-table";
@@ -62,6 +62,17 @@ export class StreamSettingsStorage extends BaseSettingsStorage<StreamPref> {
                 [GyroSource.AUTO]: t('auto'),
                 [GyroSource.DEVICE]: t('device'),
                 [GyroSource.CONTROLLER]: t('controller'),
+            },
+        },
+
+        [StreamPref.GYRO_OUTPUT]: {
+            requiredVariants: 'full',
+            label: t('gyro-output'),
+            default: GyroOutput.AUTO,
+            options: {
+                [GyroOutput.AUTO]: t('auto'),
+                [GyroOutput.STICK]: t('gyro-output-stick'),
+                [GyroOutput.TOUCH]: t('gyro-output-touch'),
             },
         },
 
