@@ -1,13 +1,5 @@
-import { StreamPref } from "@/enums/pref-keys";
-import { GyroAxes, GyroBehavior, GyroMode, GyroOutput, GyroSource, GyroStick } from "@/enums/pref-values";
-import { BxEventBus } from "@/utils/bx-event-bus";
-import { BxLogger } from "@/utils/bx-logger";
-import { generateVirtualControllerMapping, isGyroCapableGamepad, isMotionSensorSubGamepad } from "@/utils/gamepad";
-import { AppInterface, STATES } from "@/utils/global";
-import { getStreamPref, setStreamPref } from "@/utils/pref-utils";
-import { Toast } from "@/utils/toast";
-import { t } from "@/utils/translation";
-import { UserAgent } from "@/utils/user-agent";
+import { GyroAxes, GyroBehavior, GyroMode, GyroOutput, GyroSource, GyroStick, StreamPref, getStreamPref, setStreamPref } from "./prefs";
+import { AppInterface, BxEventBus, BxLogger, STATES, Toast, UserAgent, generateVirtualControllerMapping, isGyroCapableGamepad, isMotionSensorSubGamepad, t, type XcloudGamepad } from "./bx";
 import { GyroTouch } from "./gyro-touch";
 
 export type ExternalGyroSample = {
@@ -502,7 +494,7 @@ export class GyroManager {
 
         const stickLabel = this.stick === GyroStick.LS ? t('left-stick') : t('right-stick');
         const statusMsg = targetEnable ? `${t('enabled')} (${stickLabel}, ${this.sourceLabel(this.source)})` : t('disabled');
-        Toast.show(`🎯 ${t('gyroscope')}`, statusMsg, { instant: true });
+        Toast.show(t('gyroscope'), statusMsg, { instant: true });
 
         return targetEnable;
     }
@@ -538,7 +530,7 @@ export class GyroManager {
         this.recalibrate(false);
 
         const stickLabel = nextStick === GyroStick.LS ? t('gyro-left-stick-racing') : t('gyro-right-stick-aim');
-        Toast.show(`🎯 ${t('gyroscope')}`, stickLabel, { instant: true });
+        Toast.show(t('gyroscope'), stickLabel, { instant: true });
         return nextStick;
     }
 
@@ -560,7 +552,7 @@ export class GyroManager {
         this.smoothY = 0;
 
         if (showToast) {
-            Toast.show(`🎯 ${t('gyroscope')}`, t('gyro-recentered'), { instant: true });
+            Toast.show(t('gyroscope'), t('gyro-recentered'), { instant: true });
         }
     }
 

@@ -1,0 +1,11 @@
+{
+  "name": "bx-gyro",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Gyroscope and touch aiming add-on for the official Better xCloud script",
+  "scripts": {
+    "build": "bun build.ts",
+    "check": "tsc --noEmit -p ."
+  }
+}

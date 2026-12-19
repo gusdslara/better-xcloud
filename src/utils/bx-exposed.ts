@@ -14,7 +14,6 @@ import { BxEventBus } from "./bx-event-bus";
 import { FeatureGates } from "./feature-gates";
 import { getGlobalPref } from "./pref-utils";
 import { LocalCoOpManager } from "./local-co-op-manager";
-import { GyroManager, type ExternalGyroSample, type HostController } from "@/modules/gyro-manager";
 
 export enum SupportedInputType {
     CONTROLLER = 'Controller',
@@ -274,13 +273,5 @@ export const BxExposed = {
     hasCustomTouchControl: TouchController.hasCustomControl,
     hasCustomNativeMkb: (productId: string) => {
         return BX_FLAGS.ForceNativeMkbTitles?.includes(productId);
-    },
-
-    isGyroActive: isFullVersion() ? () => GyroManager.getInstance().isActivelyPolling() : () => false,
-    feedGyroData: isFullVersion() ? (data: ExternalGyroSample) => GyroManager.getInstance().feedExternalSample(data) : () => {},
-    gyroDebug: isFullVersion() ? () => GyroManager.getInstance().getDebugLine() : () => '',
-    toggleGyro: isFullVersion() ? (force?: boolean) => GyroManager.getInstance().toggle(force) : () => Promise.resolve(false),
-    setGyroControllers: isFullVersion() ? (controllers: HostController[]) => GyroManager.getInstance().setHostControllers(controllers) : () => {},
-    // Current gyro source ('auto' | 'device' | 'controller'), for hosts that must decide how to reach the controller
-    gyroSource: isFullVersion() ? () => GyroManager.getInstance().getSource() : () => 'auto',
+    }
 };

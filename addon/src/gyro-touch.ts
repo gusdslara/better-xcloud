@@ -1,4 +1,4 @@
-import { BxLogger } from "@/utils/bx-logger";
+import { BxLogger, type XcloudGamepad } from "./bx";
 
 // Aims by dragging on the screen, for games with their own touch UI (Fortnite...): any stick input makes those
 // games switch to their controller UI. While a finger is down on the right side of the screen the gyro rides on
